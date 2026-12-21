@@ -25,7 +25,9 @@
 #include <unistd.h>
 #endif
 
+#include "display.h"
 #include "event.h"
+#include "ui/uidisplay.h"
 #include "fuse.h"
 #include "input.h"
 #include "machine.h"
@@ -158,6 +160,72 @@ fuse_ml_reset( void )
 /* In-memory save states for search (Go-Explore etc). Slots grow on demand. */
 static libspectrum_snap **fuse_ml_slots = NULL;
 static size_t fuse_ml_slot_count = 0;
+static size_t fuse_ml_slots_used = 0;      /* slots currently holding a state */
+static size_t fuse_ml_slot_bytes = 0;      /* RAM page bytes held by all slots */
+static int fuse_ml_state_overlay = 1;      /* FUSE_ML_STATE_OVERLAY=0 hides it */
+
+static size_t
+fuse_ml_snap_page_bytes( libspectrum_snap *snap )
+{
+  size_t i, bytes = 0;
+  for( i = 0; i < 64; i++ )
+    if( libspectrum_snap_pages( snap, i ) ) bytes += 0x4000;
+  return bytes;
+}
+
+/* 3x5 pixel glyphs, one row per byte (bits 2..0 = left..right). */
+extern libspectrum_byte display_last_border;  /* display.c */
+
+static const char fuse_ml_font_chars[] = "0123456789.ABEKMSV ";
+static const libspectrum_byte fuse_ml_font[][5] = {
+  { 7, 5, 5, 5, 7 }, { 2, 6, 2, 2, 7 }, { 7, 1, 7, 4, 7 }, { 7, 1, 3, 1, 7 },
+  { 5, 5, 7, 1, 1 }, { 7, 4, 7, 1, 7 }, { 7, 4, 7, 5, 7 }, { 7, 1, 1, 1, 1 },
+  { 7, 5, 7, 5, 7 }, { 7, 5, 7, 1, 7 }, { 0, 0, 0, 0, 2 }, { 2, 5, 7, 5, 5 },
+  { 6, 5, 6, 5, 6 }, { 7, 4, 6, 4, 7 }, { 5, 5, 6, 5, 5 }, { 5, 7, 7, 5, 5 },
+  { 3, 4, 2, 1, 6 }, { 5, 5, 5, 5, 2 }, { 0, 0, 0, 0, 0 },
+};
+
+/* Draw "SAVES <n> <x.x>MB" in the bottom-right corner of the border, straight
+   into the UI's frame buffer. GETSCREEN reads the emulated display, so the
+   overlay never appears in observations or recordings. */
+void
+fuse_ml_draw_overlay( void )
+{
+  char text[ 48 ];
+  int len, i, row, col, x0, y0, w, h, ink, paper;
+
+  if( !fuse_ml_state_overlay || !fuse_ml_visual_mode ||
+      !fuse_ml_slots_used || machine_current->timex ) return;
+
+  len = snprintf( text, sizeof( text ), "SAVES %lu %.1fMB",
+                  (unsigned long)fuse_ml_slots_used,
+                  fuse_ml_slot_bytes / ( 1024.0 * 1024.0 ) );
+  if( len <= 0 ) return;
+  if( len >= (int)sizeof( text ) ) len = sizeof( text ) - 1;
+
+  w = len * 4 + 1; h = 7;
+  x0 = DISPLAY_ASPECT_WIDTH - w - 2;
+  y0 = DISPLAY_SCREEN_HEIGHT - h - 2;
+  paper = display_last_border & 0x07;
+  ink = ( paper >= 4 ) ? 0 : 7;            /* dark text on light borders */
+
+  for( row = 0; row < h; row++ )
+    for( col = 0; col < w; col++ )
+      uidisplay_putpixel( x0 + col, y0 + row, paper );
+
+  for( i = 0; i < len; i++ ) {
+    const char *found = strchr( fuse_ml_font_chars, text[ i ] );
+    if( !found ) continue;
+    for( row = 0; row < 5; row++ ) {
+      libspectrum_byte bits = fuse_ml_font[ found - fuse_ml_font_chars ][ row ];
+      for( col = 0; col < 3; col++ )
+        if( bits & ( 4 >> col ) )
+          uidisplay_putpixel( x0 + 1 + i * 4 + col, y0 + 1 + row, ink );
+    }
+  }
+
+  uidisplay_area( x0, y0, w, h );
+}
 
 static int
 fuse_ml_save_slot( unsigned long slot )
@@ -173,9 +241,34 @@ fuse_ml_save_slot( unsigned long slot )
     fuse_ml_slots = grown;
     fuse_ml_slot_count = n;
   }
-  if( fuse_ml_slots[ slot ] ) libspectrum_snap_free( fuse_ml_slots[ slot ] );
+  if( fuse_ml_slots[ slot ] ) {
+    fuse_ml_slot_bytes -= fuse_ml_snap_page_bytes( fuse_ml_slots[ slot ] );
+    libspectrum_snap_free( fuse_ml_slots[ slot ] );
+  } else {
+    fuse_ml_slots_used++;
+  }
   fuse_ml_slots[ slot ] = libspectrum_snap_alloc();
-  return snapshot_copy_to( fuse_ml_slots[ slot ] );
+  if( snapshot_copy_to( fuse_ml_slots[ slot ] ) ) return 1;
+
+  /* Fuse copies all 64 RAM pages (1 MB) into every snapshot. A 48K machine
+     only uses pages 5, 2 and 0, so drop the rest to keep slots at ~48 KB.
+     LOADSTATE skips pages that are absent. */
+  if( machine_current->machine == LIBSPECTRUM_MACHINE_48 ||
+      machine_current->machine == LIBSPECTRUM_MACHINE_48_NTSC ||
+      machine_current->machine == LIBSPECTRUM_MACHINE_16 ) {
+    int i;
+    for( i = 0; i < 64; i++ ) {
+      libspectrum_byte *page;
+      if( i == 0 || i == 2 || i == 5 ) continue;
+      page = libspectrum_snap_pages( fuse_ml_slots[ slot ], i );
+      if( page ) {
+        libspectrum_free( page );
+        libspectrum_snap_set_pages( fuse_ml_slots[ slot ], i, NULL );
+      }
+    }
+  }
+  fuse_ml_slot_bytes += fuse_ml_snap_page_bytes( fuse_ml_slots[ slot ] );
+  return 0;
 }
 
 static int
@@ -834,6 +927,23 @@ fuse_ml_handle_command( int fd, char *line, int *disconnect )
       return fuse_ml_send_text( fd, "ERR invalid frame count\n" );
 
     return fuse_ml_step_attrs( fd, keys, key_count, frames );
+  } else if( !strcmp( command, "STATEINFO" ) ) {
+    char response[ 64 ];
+    snprintf( response, sizeof( response ), "STATES %lu %lu\n",
+              (unsigned long)fuse_ml_slots_used,
+              (unsigned long)fuse_ml_slot_bytes );
+    return fuse_ml_send_text( fd, response );
+  } else if( !strcmp( command, "CLEARSTATES" ) ) {
+    size_t i;
+    for( i = 0; i < fuse_ml_slot_count; i++ )
+      if( fuse_ml_slots[ i ] ) {
+        libspectrum_snap_free( fuse_ml_slots[ i ] );
+        fuse_ml_slots[ i ] = NULL;
+      }
+    fuse_ml_slots_used = 0;
+    fuse_ml_slot_bytes = 0;
+    display_refresh_all();
+    return fuse_ml_send_text( fd, "OK\n" );
   } else if( !strcmp( command, "SAVESTATE" ) || !strcmp( command, "LOADSTATE" ) ) {
     unsigned long slot;
     int saving = !strcmp( command, "SAVESTATE" );
@@ -1003,9 +1113,12 @@ fuse_ml_configure_from_env( void )
   const char *visual_pace = getenv( "FUSE_ML_VISUAL_PACE_MS" );
   const char *socket_path = getenv( "FUSE_ML_SOCKET" );
   const char *reset_snapshot = getenv( "FUSE_ML_RESET_SNAPSHOT" );
+  const char *state_overlay = getenv( "FUSE_ML_STATE_OVERLAY" );
   unsigned long parsed_pace = 0;
 
   if( !mode || !*mode || !strcmp( mode, "0" ) ) return 0;
+
+  if( state_overlay && !strcmp( state_overlay, "0" ) ) fuse_ml_state_overlay = 0;
 
   fuse_ml_mode = 1;
 

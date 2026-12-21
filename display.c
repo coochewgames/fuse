@@ -928,6 +928,8 @@ update_ui_screen( void )
 
     rectangle_inactive_count = 0;
 
+    if( fuse_ml_mode_enabled() ) fuse_ml_draw_overlay();
+
     uidisplay_frame_end();
   }
 }

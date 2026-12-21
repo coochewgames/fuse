@@ -21,5 +21,6 @@ int fuse_ml_visual_mode_enabled( void );
 int fuse_ml_init_socket( void );
 int fuse_ml_loop( void );
 void fuse_ml_shutdown( void );
+void fuse_ml_draw_overlay( void );
 
 #endif			/* #ifndef FUSE_ML_BRIDGE_H */

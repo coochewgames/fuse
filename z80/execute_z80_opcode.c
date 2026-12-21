@@ -976,6 +976,7 @@ static void arithmetic_logical(Z80_MNEMONIC op, const char *operand_1, const cha
      *  operation uses the accumulator register A.
      */
     if (operand_2 == NULL || strlen(operand_2) == 0) {
+        free(op_2);     /* op_2 may hold strdup("") here; don't leak it */
         op_2 = strdup(op_1);
 
         strcpy(op_1, "A");
