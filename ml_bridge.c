@@ -155,6 +155,39 @@ fuse_ml_reset( void )
   return error;
 }
 
+/* In-memory save states for search (Go-Explore etc). Slots grow on demand. */
+static libspectrum_snap **fuse_ml_slots = NULL;
+static size_t fuse_ml_slot_count = 0;
+
+static int
+fuse_ml_save_slot( unsigned long slot )
+{
+  if( slot >= fuse_ml_slot_count ) {
+    size_t n = fuse_ml_slot_count ? fuse_ml_slot_count : 256;
+    libspectrum_snap **grown;
+    while( n <= slot ) n *= 2;
+    grown = realloc( fuse_ml_slots, n * sizeof( *grown ) );
+    if( !grown ) return 1;
+    memset( grown + fuse_ml_slot_count, 0,
+            ( n - fuse_ml_slot_count ) * sizeof( *grown ) );
+    fuse_ml_slots = grown;
+    fuse_ml_slot_count = n;
+  }
+  if( fuse_ml_slots[ slot ] ) libspectrum_snap_free( fuse_ml_slots[ slot ] );
+  fuse_ml_slots[ slot ] = libspectrum_snap_alloc();
+  return snapshot_copy_to( fuse_ml_slots[ slot ] );
+}
+
+static int
+fuse_ml_load_slot( unsigned long slot )
+{
+  int error;
+  if( slot >= fuse_ml_slot_count || !fuse_ml_slots[ slot ] ) return 1;
+  error = snapshot_copy_from( fuse_ml_slots[ slot ] );
+  if( !error ) fuse_ml_game_resync();
+  return error;
+}
+
 static int
 fuse_ml_step_frames( unsigned long frame_count )
 {
@@ -801,6 +834,14 @@ fuse_ml_handle_command( int fd, char *line, int *disconnect )
       return fuse_ml_send_text( fd, "ERR invalid frame count\n" );
 
     return fuse_ml_step_attrs( fd, keys, key_count, frames );
+  } else if( !strcmp( command, "SAVESTATE" ) || !strcmp( command, "LOADSTATE" ) ) {
+    unsigned long slot;
+    int saving = !strcmp( command, "SAVESTATE" );
+    if( !arg1 || arg2 || arg3 || extra || fuse_ml_parse_ulong( arg1, &slot ) )
+      return fuse_ml_send_text( fd, "ERR usage: SAVESTATE|LOADSTATE <slot>\n" );
+    if( saving ? fuse_ml_save_slot( slot ) : fuse_ml_load_slot( slot ) )
+      return fuse_ml_send_text( fd, "ERR state slot failed\n" );
+    return fuse_ml_send_text( fd, "OK\n" );
   } else if( !strcmp( command, "QUIT" ) ) {
     fuse_exiting = 1;
     *disconnect = 1;
