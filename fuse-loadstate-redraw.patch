@@ -1,0 +1,14 @@
+--- a/ml_bridge.c	2026-12-21 10:20:20.909626218 +0000
++++ b/ml_bridge.c	2026-12-21 10:20:20.910869769 +0000
+@@ -277,7 +277,10 @@
+   int error;
+   if( slot >= fuse_ml_slot_count || !fuse_ml_slots[ slot ] ) return 1;
+   error = snapshot_copy_from( fuse_ml_slots[ slot ] );
+-  if( !error ) fuse_ml_game_resync();
++  if( !error ) {
++    fuse_ml_game_resync();
++    display_refresh_all();        /* whole screen changed: repaint it all */
++  }
+   return error;
+ }
+ 

@@ -277,7 +277,10 @@ fuse_ml_load_slot( unsigned long slot )
   int error;
   if( slot >= fuse_ml_slot_count || !fuse_ml_slots[ slot ] ) return 1;
   error = snapshot_copy_from( fuse_ml_slots[ slot ] );
-  if( !error ) fuse_ml_game_resync();
+  if( !error ) {
+    fuse_ml_game_resync();
+    display_refresh_all();        /* whole screen changed: repaint it all */
+  }
   return error;
 }
 
