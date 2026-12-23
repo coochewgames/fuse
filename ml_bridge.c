@@ -15,6 +15,8 @@
 #include "config.h"
 
 #include <errno.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,6 +81,46 @@ fuse_ml_send_text( int fd, const char *text )
   return fuse_ml_send( fd, text, strlen( text ) );
 }
 
+/* Wait until fd is readable. While nothing arrives, keep the UI's event loop
+   running so the window repaints and the OS doesn't mark Fuse as hung.
+   Returns 0 when readable, -1 on error or when Fuse is exiting. */
+static int
+fuse_ml_wait_readable( int fd )
+{
+  while( !fuse_exiting ) {
+    struct pollfd pfd;
+    int n;
+
+    pfd.fd = fd; pfd.events = POLLIN; pfd.revents = 0;
+    n = poll( &pfd, 1, 20 );
+    if( n > 0 ) return 0;
+    if( n < 0 && errno != EINTR ) return -1;
+    ui_event();
+  }
+  return -1;
+}
+
+static char fuse_ml_rbuf[ 8192 ];
+static size_t fuse_ml_rbuf_pos = 0, fuse_ml_rbuf_len = 0;
+
+/* Returns 1 and a byte in *c, 0 on EOF, -1 on error. */
+static int
+fuse_ml_read_byte( int fd, char *c )
+{
+  if( fuse_ml_rbuf_pos == fuse_ml_rbuf_len ) {
+    ssize_t n;
+    if( fuse_ml_wait_readable( fd ) ) return -1;
+    do {
+      n = read( fd, fuse_ml_rbuf, sizeof( fuse_ml_rbuf ) );
+    } while( n < 0 && errno == EINTR );
+    if( n <= 0 ) return n == 0 ? 0 : -1;
+    fuse_ml_rbuf_pos = 0;
+    fuse_ml_rbuf_len = n;
+  }
+  *c = fuse_ml_rbuf[ fuse_ml_rbuf_pos++ ];
+  return 1;
+}
+
 static int
 fuse_ml_read_line( int fd, char *buffer, size_t length )
 {
@@ -88,13 +130,12 @@ fuse_ml_read_line( int fd, char *buffer, size_t length )
 
   while( 1 ) {
     char c;
-    ssize_t read_result = read( fd, &c, 1 );
+    int read_result = fuse_ml_read_byte( fd, &c );
 
     if( read_result == 0 ) {
       if( pos == 0 ) return 0;
       break;
     } else if( read_result < 0 ) {
-      if( errno == EINTR ) continue;
       return -1;
     }
 
@@ -103,7 +144,7 @@ fuse_ml_read_line( int fd, char *buffer, size_t length )
 
     if( pos + 1 >= length ) {
       do {
-        read_result = read( fd, &c, 1 );
+        read_result = fuse_ml_read_byte( fd, &c );
       } while( read_result == 1 && c != '\n' );
       return -2;
     }
@@ -176,34 +217,60 @@ fuse_ml_snap_page_bytes( libspectrum_snap *snap )
 /* 3x5 pixel glyphs, one row per byte (bits 2..0 = left..right). */
 extern libspectrum_byte display_last_border;  /* display.c */
 
-static const char fuse_ml_font_chars[] = "0123456789.ABEKMSV ";
+static const char fuse_ml_font_chars[] =
+  "0123456789.ABCDEFGHIJKLMNOPQRSTUVWXYZ :/-";
 static const libspectrum_byte fuse_ml_font[][5] = {
   { 7, 5, 5, 5, 7 }, { 2, 6, 2, 2, 7 }, { 7, 1, 7, 4, 7 }, { 7, 1, 3, 1, 7 },
   { 5, 5, 7, 1, 1 }, { 7, 4, 7, 1, 7 }, { 7, 4, 7, 5, 7 }, { 7, 1, 1, 1, 1 },
-  { 7, 5, 7, 5, 7 }, { 7, 5, 7, 1, 7 }, { 0, 0, 0, 0, 2 }, { 2, 5, 7, 5, 5 },
-  { 6, 5, 6, 5, 6 }, { 7, 4, 6, 4, 7 }, { 5, 5, 6, 5, 5 }, { 5, 7, 7, 5, 5 },
-  { 3, 4, 2, 1, 6 }, { 5, 5, 5, 5, 2 }, { 0, 0, 0, 0, 0 },
+  { 7, 5, 7, 5, 7 }, { 7, 5, 7, 1, 7 }, { 0, 0, 0, 0, 2 },
+  { 2, 5, 7, 5, 5 }, { 6, 5, 6, 5, 6 }, { 3, 4, 4, 4, 3 }, { 6, 5, 5, 5, 6 },  /* A-D */
+  { 7, 4, 6, 4, 7 }, { 7, 4, 6, 4, 4 }, { 3, 4, 5, 5, 3 }, { 5, 5, 7, 5, 5 },  /* E-H */
+  { 7, 2, 2, 2, 7 }, { 1, 1, 1, 5, 2 }, { 5, 5, 6, 5, 5 }, { 4, 4, 4, 4, 7 },  /* I-L */
+  { 5, 7, 7, 5, 5 }, { 6, 5, 5, 5, 5 }, { 2, 5, 5, 5, 2 }, { 6, 5, 6, 4, 4 },  /* M-P */
+  { 2, 5, 5, 6, 3 }, { 6, 5, 6, 5, 5 }, { 3, 4, 2, 1, 6 }, { 7, 2, 2, 2, 2 },  /* Q-T */
+  { 5, 5, 5, 5, 7 }, { 5, 5, 5, 5, 2 }, { 5, 5, 7, 7, 5 }, { 5, 5, 2, 5, 5 },  /* U-X */
+  { 5, 5, 2, 2, 2 }, { 7, 1, 2, 4, 7 },                                        /* Y-Z */
+  { 0, 0, 0, 0, 0 }, { 0, 2, 0, 2, 0 }, { 1, 1, 2, 4, 4 }, { 0, 0, 7, 0, 0 },  /* :/- */
 };
 
-/* Draw "SAVES <n> <x.x>MB" in the bottom-right corner of the border, straight
+/* Text set by the client with OVERLAY; empty means show this process's own
+   save-state count. */
+static char fuse_ml_overlay_text[ 72 ] = "";
+static int fuse_ml_overlay_drawn_w = 0;   /* widest box drawn, for erasing */
+
+/* Draw the overlay text in the bottom-right corner of the border, straight
    into the UI's frame buffer. GETSCREEN reads the emulated display, so the
    overlay never appears in observations or recordings. */
 void
 fuse_ml_draw_overlay( void )
 {
-  char text[ 48 ];
+  char text[ 80 ];
   int len, i, row, col, x0, y0, w, h, ink, paper;
 
   if( !fuse_ml_state_overlay || !fuse_ml_visual_mode ||
-      !fuse_ml_slots_used || machine_current->timex ) return;
+      machine_current->timex ) return;
 
-  len = snprintf( text, sizeof( text ), "SAVES %lu %.1fMB",
-                  (unsigned long)fuse_ml_slots_used,
-                  fuse_ml_slot_bytes / ( 1024.0 * 1024.0 ) );
-  if( len <= 0 ) return;
+  if( fuse_ml_overlay_text[ 0 ] ) {
+    len = snprintf( text, sizeof( text ), "%s", fuse_ml_overlay_text );
+  } else if( fuse_ml_slots_used ) {
+    if( fuse_ml_slot_bytes < 1024 * 1024 )
+      len = snprintf( text, sizeof( text ), "SAVES %lu %luKB",
+                      (unsigned long)fuse_ml_slots_used,
+                      (unsigned long)( fuse_ml_slot_bytes / 1024 ) );
+    else
+      len = snprintf( text, sizeof( text ), "SAVES %lu %.1fMB",
+                      (unsigned long)fuse_ml_slots_used,
+                      fuse_ml_slot_bytes / ( 1024.0 * 1024.0 ) );
+  } else {
+    len = 0;
+  }
+  if( len < 0 ) return;
   if( len >= (int)sizeof( text ) ) len = sizeof( text ) - 1;
 
-  w = len * 4 + 1; h = 7;
+  w = len ? len * 4 + 1 : 0; h = 7;
+  if( w < fuse_ml_overlay_drawn_w ) w = fuse_ml_overlay_drawn_w;  /* erase old */
+  if( !w ) return;
+  fuse_ml_overlay_drawn_w = len ? len * 4 + 1 : 0;
   x0 = DISPLAY_ASPECT_WIDTH - w - 2;
   y0 = DISPLAY_SCREEN_HEIGHT - h - 2;
   paper = display_last_border & 0x07;
@@ -213,9 +280,10 @@ fuse_ml_draw_overlay( void )
     for( col = 0; col < w; col++ )
       uidisplay_putpixel( x0 + col, y0 + row, paper );
 
+  x0 += w - ( len * 4 + 1 );               /* right-align the text */
   for( i = 0; i < len; i++ ) {
     const char *found = strchr( fuse_ml_font_chars, text[ i ] );
-    if( !found ) continue;
+    if( !found || !text[ i ] ) continue;
     for( row = 0; row < 5; row++ ) {
       libspectrum_byte bits = fuse_ml_font[ found - fuse_ml_font_chars ][ row ];
       for( col = 0; col < 3; col++ )
@@ -224,7 +292,7 @@ fuse_ml_draw_overlay( void )
     }
   }
 
-  uidisplay_area( x0, y0, w, h );
+  uidisplay_area( DISPLAY_ASPECT_WIDTH - w - 2, y0, w, h );
 }
 
 static int
@@ -284,20 +352,48 @@ fuse_ml_load_slot( unsigned long slot )
   return error;
 }
 
+/* Diagnostics for a step that never completes a frame (seen once at the end
+   of Processing Plant). Sent back to the client in the ERR line. */
+static char fuse_ml_stall_text[ 160 ];
+static int fuse_ml_guard_event = -1;
+
+static void
+fuse_ml_guard_fn( libspectrum_dword last_tstates GCC_UNUSED, int type GCC_UNUSED,
+                  void *user_data GCC_UNUSED )
+{
+  /* Does nothing: it only makes z80_do_opcodes() return to the step loop */
+}
+
 static int
 fuse_ml_step_frames( unsigned long frame_count )
 {
   unsigned long i;
+  libspectrum_dword per_frame = machine_current->timings.tstates_per_frame;
+
+  if( fuse_ml_guard_event < 0 )
+    fuse_ml_guard_event = event_register( fuse_ml_guard_fn, "ML step guard" );
 
   for( i = 0; i < frame_count && !fuse_exiting; i++ ) {
     libspectrum_dword current_frame = spectrum_frame_count();
-    size_t watchdog = 0;
+    double started = timer_get_time();
 
     while( !fuse_exiting && spectrum_frame_count() == current_frame ) {
+      /* Normally the frame event is less than a frame away. If it is not,
+         run at most a frame's worth of t-states before checking again. */
+      if( event_next_event > tstates + per_frame )
+        event_add( tstates + per_frame, fuse_ml_guard_event );
       z80_do_opcodes();
       event_do_events();
 
-      if( ++watchdog > 20000000 ) return 1;
+      if( timer_get_time() - started > 2.0 ) {
+        snprintf( fuse_ml_stall_text, sizeof( fuse_ml_stall_text ),
+                  "ERR step stalled frame=%lu tstates=%lu next_event=%lu "
+                  "pc=0x%04x iff1=%d halted=%d\n",
+                  (unsigned long)current_frame, (unsigned long)tstates,
+                  (unsigned long)event_next_event, (unsigned)z80.pc.w, z80.iff1,
+                  z80.halted );
+        return 2;
+      }
     }
 
     if( fuse_ml_visual_mode && fuse_ml_visual_pace_ms > 0 )
@@ -609,6 +705,7 @@ fuse_ml_apply_keys( const unsigned long *action_keys, size_t action_key_count,
   size_t pressed_count = 0;
   size_t i;
   int release_failed = 0;
+  int step_error;
 
   if( reward ) *reward = 0;
   if( done ) *done = 0;
@@ -637,10 +734,11 @@ fuse_ml_apply_keys( const unsigned long *action_keys, size_t action_key_count,
     pressed_keys[pressed_count++] = key;
   }
 
-  if( fuse_ml_step_frames( frames ) ) {
+  if( ( step_error = fuse_ml_step_frames( frames ) ) ) {
     for( i = pressed_count; i > 0; i-- )
       fuse_ml_key_event( INPUT_EVENT_KEYRELEASE, pressed_keys[i - 1] );
-    if( error_text ) *error_text = "ERR step failed\n";
+    if( error_text )
+      *error_text = step_error == 2 ? fuse_ml_stall_text : "ERR step failed\n";
     return 1;
   }
 
@@ -786,11 +884,30 @@ fuse_ml_step_attrs( int fd, const unsigned long *keys, size_t key_count,
 static int
 fuse_ml_handle_command( int fd, char *line, int *disconnect )
 {
-  char *command = strtok( line, " \t" );
-  char *arg1 = strtok( NULL, " \t" );
-  char *arg2 = strtok( NULL, " \t" );
-  char *arg3 = strtok( NULL, " \t" );
-  char *extra = strtok( NULL, " \t" );
+  char *command, *arg1, *arg2, *arg3, *extra;
+
+  if( !strncmp( line, "OVERLAY", 7 ) && ( !line[7] || line[7] == ' ' ) ) {
+    const char *src = line + 7;
+    size_t n = 0;
+    while( *src == ' ' ) src++;
+    while( *src && n + 1 < sizeof( fuse_ml_overlay_text ) ) {
+      char c = *src++;
+      if( c >= 'a' && c <= 'z' ) c -= 'a' - 'A';
+      fuse_ml_overlay_text[ n++ ] = c;
+    }
+    fuse_ml_overlay_text[ n ] = '\0';
+    if( fuse_ml_visual_mode ) {      /* show it now, even between steps */
+      fuse_ml_draw_overlay();
+      uidisplay_frame_end();
+    }
+    return fuse_ml_send_text( fd, "OK\n" );
+  }
+
+  command = strtok( line, " \t" );
+  arg1 = strtok( NULL, " \t" );
+  arg2 = strtok( NULL, " \t" );
+  arg3 = strtok( NULL, " \t" );
+  extra = strtok( NULL, " \t" );
 
   if( !command ) return 0;
 
@@ -964,12 +1081,29 @@ fuse_ml_handle_command( int fd, char *line, int *disconnect )
   return fuse_ml_send_text( fd, "ERR unknown command\n" );
 }
 
+/* AppKit/GDK catch SIGTERM and then do nothing with it, so `kill` could not
+   stop a bridge process. Set the exit flag ourselves; the wait loop notices
+   within 20 ms. SIGINT is left alone so Ctrl-C on a client script leaves
+   Fuse running. */
+static void
+fuse_ml_signal_exit( int sig GCC_UNUSED )
+{
+  fuse_exiting = 1;
+}
+
 int
 fuse_ml_init_socket( void )
 {
   struct sockaddr_un addr;
+  struct sigaction sa;
 
   if( !fuse_ml_mode ) return 0;
+
+  memset( &sa, 0, sizeof( sa ) );
+  sa.sa_handler = fuse_ml_signal_exit;
+  sigemptyset( &sa.sa_mask );
+  sigaction( SIGTERM, &sa, NULL );
+  sigaction( SIGHUP, &sa, NULL );
 
   fuse_ml_server_fd = socket( AF_UNIX, SOCK_STREAM, 0 );
   if( fuse_ml_server_fd < 0 ) {
@@ -1023,7 +1157,11 @@ fuse_ml_loop( void )
   fuse_ml_game_resync();
 
   while( !fuse_exiting ) {
-    int client_fd = accept( fuse_ml_server_fd, NULL, NULL );
+    int client_fd;
+
+    if( fuse_ml_wait_readable( fuse_ml_server_fd ) ) break;
+    client_fd = accept( fuse_ml_server_fd, NULL, NULL );
+    fuse_ml_rbuf_pos = fuse_ml_rbuf_len = 0;
 
     if( client_fd < 0 ) {
       if( errno == EINTR ) continue;

@@ -40,6 +40,7 @@
 #include "keyboard.h"
 #include "machine.h"
 #include "machines/specplus3.h"
+#include "ml_bridge.h"
 #include "menu.h"
 #include "peripherals/ide/simpleide.h"
 #include "peripherals/ide/zxatasp.h"
@@ -232,7 +233,12 @@ ui_init( int *argc, char ***argv )
   /* Create the statusbar */
   gtkstatusbar_create( GTK_BOX( box ) );
 
-  gtk_widget_show_all( gtkui_window );
+  /* A headless ML bridge process has nothing to show: keep its window hidden
+     until a client switches it to visual mode (see ui_event). */
+  if( fuse_ml_mode_enabled() && !fuse_ml_visual_mode_enabled() )
+    gtk_widget_show_all( box );
+  else
+    gtk_widget_show_all( gtkui_window );
   gtkstatusbar_set_visibility( settings_current.statusbar );
 
   ui_mouse_present = 1;
@@ -304,6 +310,10 @@ gtkui_make_menu(GtkAccelGroup **accel_group,
 int
 ui_event(void)
 {
+  if( fuse_ml_mode_enabled() && fuse_ml_visual_mode_enabled() &&
+      !gtk_widget_get_visible( gtkui_window ) )
+    gtk_widget_show( gtkui_window );
+
   while(gtk_events_pending())
     gtk_main_iteration();
   return 0;
@@ -368,7 +378,8 @@ static gboolean
 gtkui_lose_focus( GtkWidget *widget GCC_UNUSED,
 		  GdkEvent *event GCC_UNUSED, gpointer data GCC_UNUSED )
 {
-  keyboard_release_all();
+  /* The ML bridge holds keys itself; a focus change must not drop them. */
+  if( !fuse_ml_mode_enabled() ) keyboard_release_all();
   ui_mouse_suspend();
   return TRUE;
 }
@@ -394,7 +405,10 @@ gtkui_delete( GtkWidget *widget GCC_UNUSED, GdkEvent *event GCC_UNUSED,
 void
 menu_file_exit( GtkAction *gtk_action GCC_UNUSED, gpointer data GCC_UNUSED )
 {
-  if( gtkui_confirm( "Exit Fuse?" ) ) {
+  /* Under the ML bridge, exit at once: the confirm dialog is modal and, for
+     the hidden headless window, may never be seen, which left Fuse stuck
+     and its menus blocked. */
+  if( fuse_ml_mode_enabled() || gtkui_confirm( "Exit Fuse?" ) ) {
 
     if( menu_check_media_changed() ) return;
 

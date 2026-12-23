@@ -32,6 +32,7 @@
 #include "gtkinternals.h"
 #include "input.h"
 #include "keyboard.h"
+#include "ml_bridge.h"
 #include "ui/ui.h"
 
 /* Given a hardware keycode, return the keyval which would have been returned if
@@ -85,6 +86,10 @@ gtkkeyboard_keypress( GtkWidget *widget GCC_UNUSED, GdkEvent *event,
   if( event->key.keyval == GDK_KEY_F1 && event->key.state == 0 )
     ui_mouse_suspend();
 
+  /* Under the ML bridge only the client drives the keyboard. Returning
+     FALSE still lets menu accelerators through. */
+  if( fuse_ml_mode_enabled() ) return FALSE;
+
   fuse_event.type = INPUT_EVENT_KEYPRESS;
   get_keysyms( &fuse_event, event->key.hardware_keycode, event->key.keyval, event->key.group );
 
@@ -98,6 +103,10 @@ gtkkeyboard_keyrelease( GtkWidget *widget GCC_UNUSED, GdkEvent *event,
 			gpointer data GCC_UNUSED )
 {
   input_event_t fuse_event;
+
+  /* Under the ML bridge only the client drives the keyboard. Returning
+     FALSE still lets menu accelerators through. */
+  if( fuse_ml_mode_enabled() ) return FALSE;
 
   fuse_event.type = INPUT_EVENT_KEYRELEASE;
   get_keysyms( &fuse_event, event->key.hardware_keycode, event->key.keyval, event->key.group );
