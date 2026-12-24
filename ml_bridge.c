@@ -1072,6 +1072,14 @@ fuse_ml_handle_command( int fd, char *line, int *disconnect )
     if( saving ? fuse_ml_save_slot( slot ) : fuse_ml_load_slot( slot ) )
       return fuse_ml_send_text( fd, "ERR state slot failed\n" );
     return fuse_ml_send_text( fd, "OK\n" );
+  } else if( !strcmp( command, "SNAPWRITE" ) ) {
+    /* Save the current machine state to a snapshot file (format from the
+       extension, e.g. .szx), e.g. to play a cavern by hand in normal Fuse. */
+    if( !arg1 || arg2 || arg3 || extra )
+      return fuse_ml_send_text( fd, "ERR usage: SNAPWRITE <file>\n" );
+    if( snapshot_write( arg1 ) )
+      return fuse_ml_send_text( fd, "ERR snapshot write failed\n" );
+    return fuse_ml_send_text( fd, "OK\n" );
   } else if( !strcmp( command, "QUIT" ) ) {
     fuse_exiting = 1;
     *disconnect = 1;
