@@ -385,7 +385,8 @@ fuse_ml_step_frames( unsigned long frame_count )
       z80_do_opcodes();
       event_do_events();
 
-      if( timer_get_time() - started > 2.0 ) {
+      if( spectrum_frame_count() == current_frame &&
+          timer_get_time() - started > 2.0 ) {
         snprintf( fuse_ml_stall_text, sizeof( fuse_ml_stall_text ),
                   "ERR step stalled frame=%lu tstates=%lu next_event=%lu "
                   "pc=0x%04x iff1=%d halted=%d\n",

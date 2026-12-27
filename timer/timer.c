@@ -57,6 +57,9 @@ static double start_time;
 
 static const int TEN_MS = 10;
 
+/* The furthest ahead the next timer check can be scheduled */
+static const libspectrum_dword MAX_TIMER_TSTATES = 0x3fffffff;
+
 int timer_event;
 
 static void timer_frame( libspectrum_dword last_tstates, int event GCC_UNUSED,
@@ -203,8 +206,7 @@ static void
 timer_frame( libspectrum_dword last_tstates, int event GCC_UNUSED,
 	     void *user_data GCC_UNUSED )
 {
-  double current_time, difference;
-  long tstates;
+  double current_time, difference, tstates;
 
   if( sound_enabled && settings_current.sound ) {
     timer_frame_callback_sound( last_tstates );
@@ -246,8 +248,12 @@ timer_frame( libspectrum_dword last_tstates, int event GCC_UNUSED,
     tstates = ( ( difference + TEN_MS / 1000.0 ) *
 		machine_current->timings.processor_speed
 		) * speed + 0.5;
-  
-    event_add( last_tstates + tstates, timer_event );
+
+    /* After a long pause, or when running slower than the requested speed,
+       this can exceed the 32-bit t-state counter; limit how far ahead we go */
+    if( tstates > MAX_TIMER_TSTATES ) tstates = MAX_TIMER_TSTATES;
+
+    event_add( last_tstates + (libspectrum_dword)tstates, timer_event );
 
     start_time = current_time + TEN_MS / 1000.0;
   }
